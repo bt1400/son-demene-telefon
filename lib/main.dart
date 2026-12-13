@@ -1,6 +1,6 @@
 import 'dart:convert';
 import 'dart:async' show Timer;
-import 'dart:io' show Directory, File, Platform;
+import 'dart:io' show Directory, File, Platform, ZLibCodec;
 import 'dart:math' show Random;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -2845,7 +2845,7 @@ class OzetTab extends StatelessWidget {
                 PopupMenuItem(value: 'b', child: Text('Yedeği panoya kopyala')),
                 PopupMenuItem(value: 'r', child: Text('Panodaki yedeği geri yükle')),
                 PopupMenuItem(value: 'f', child: Text('Yedeği dosya olarak paylaş')),
-                PopupMenuItem(value: 'd', child: Text('Yedeği dosyadan yükle')),
+                PopupMenuItem(value: 'd', child: Text('Dosyadan yükle (yedek veya Excel)')),
                 PopupMenuItem(value: 'e', child: Text('Tüm verileri sil (boş başla)')),
               ],
             ),
@@ -3035,8 +3035,8 @@ class OzetTab extends StatelessWidget {
       final ok0 = await showDialog<bool>(
           context: c,
           builder: (x) => AlertDialog(
-                title: const Text('Yedek yüklensin mi?'),
-                content: const Text('Mevcut tüm kayıtların yerine seçtiğiniz yedek dosyasının içeriği gelir.'),
+                title: const Text('Dosyadan yükle'),
+                content: const Text('Yedek dosyası (.json) seçerseniz mevcut tüm kayıtların yerine yedek gelir.\n\nExcel (.xlsx) seçerseniz veriler okunur ve ekleme veya yerine koyma seçeneği sorulur.'),
                 actions: [
                   TextButton(onPressed: () => Navigator.pop(x, false), child: const Text('Vazgeç')),
                   FilledButton(onPressed: () => Navigator.pop(x, true), child: const Text('Dosya seç')),
@@ -3045,6 +3045,10 @@ class OzetTab extends StatelessWidget {
       if (ok0 != true) return;
       final t = await Nat.pickJson();
       if (t == null) return;
+      if (t.startsWith('XLSX64:')) {
+        if (c.mounted) await excelYukle(c, t.substring(7));
+        return;
+      }
       final ok = S.restore(t);
       if (c.mounted) msg(c, ok ? 'Yedek yüklendi.' : 'Seçilen dosya geçerli bir yedek değil.');
     } else if (v == 'b') {
@@ -5106,6 +5110,373 @@ class _PinState extends State<PinScreen> {
       ),
     );
   }
+}
+
+// ============================ EXCEL (.xlsx) İÇE AKTARMA ============================
+// Programın Excel düzenini okur: soldan sağa işler | giderler | mazot, aylar alt alta.
+// Ek paket gerekmez (zip + xml elle okunur).
+class ExcelVeri {
+  final List<R> isler = [], giderler = [], mazot = [];
+  final List<String> notlar = [];
+}
+
+class _XCell {
+  final Object? v; // String veya double
+  final int st; // biçim (stil) no
+  _XCell(this.v, this.st);
+}
+
+String _xUnesc(String s) => s
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAllMapped(RegExp(r'&#(x?)([0-9a-fA-F]+);'), (m) => String.fromCharCode(int.parse(m.group(2)!, radix: m.group(1) == 'x' ? 16 : 10)))
+    .replaceAll('&amp;', '&');
+
+String? _xAttr(String attrs, String name) => RegExp('(?:^|\\s)$name="([^"]*)"').firstMatch(attrs)?.group(1);
+
+Map<String, Uint8List> _xUnzip(Uint8List b) {
+  final bd = ByteData.sublistView(b);
+  var eocd = -1;
+  for (var i = b.length - 22; i >= 0 && i >= b.length - 70000; i--) {
+    if (bd.getUint32(i, Endian.little) == 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw const FormatException('Bu bir Excel (.xlsx) dosyası değil');
+  final n = bd.getUint16(eocd + 10, Endian.little);
+  var p = bd.getUint32(eocd + 16, Endian.little);
+  final out = <String, Uint8List>{};
+  for (var k = 0; k < n; k++) {
+    if (p + 46 > b.length || bd.getUint32(p, Endian.little) != 0x02014b50) break;
+    final method = bd.getUint16(p + 10, Endian.little);
+    final csize = bd.getUint32(p + 20, Endian.little);
+    final nlen = bd.getUint16(p + 28, Endian.little), elen = bd.getUint16(p + 30, Endian.little), clen = bd.getUint16(p + 32, Endian.little);
+    final lho = bd.getUint32(p + 42, Endian.little);
+    final name = utf8.decode(b.sublist(p + 46, p + 46 + nlen));
+    p += 46 + nlen + elen + clen;
+    if (!(name == 'xl/workbook.xml' || name == 'xl/_rels/workbook.xml.rels' || name == 'xl/sharedStrings.xml' || name == 'xl/styles.xml' || (name.startsWith('xl/worksheets/') && name.endsWith('.xml')))) continue;
+    final ln = bd.getUint16(lho + 26, Endian.little), le = bd.getUint16(lho + 28, Endian.little);
+    final start = lho + 30 + ln + le;
+    final data = Uint8List.sublistView(b, start, start + csize);
+    out[name] = method == 0 ? Uint8List.fromList(data) : Uint8List.fromList(ZLibCodec(raw: true).decode(data));
+  }
+  return out;
+}
+
+List<String> _xShared(String xml) {
+  final out = <String>[];
+  final x = xml.replaceAll(RegExp(r'<si\s*/>'), '<si></si>');
+  for (final m in RegExp(r'<si\b[^>]*>(.*?)</si>', dotAll: true).allMatches(x)) {
+    final s = m.group(1)!.replaceAll(RegExp(r'<rPh\b.*?</rPh>', dotAll: true), '');
+    final sb = StringBuffer();
+    for (final t in RegExp(r'<t\b[^>]*>(.*?)</t>', dotAll: true).allMatches(s)) {
+      sb.write(t.group(1));
+    }
+    out.add(_xUnesc(sb.toString()));
+  }
+  return out;
+}
+
+// Saat biçimli (h:mm) hücre stillerinin numaraları
+Set<int> _xTimeStyles(String xml) {
+  final custom = <int, String>{};
+  for (final m in RegExp(r'<numFmt\b([^>]*)>').allMatches(xml)) {
+    final id = int.tryParse(_xAttr(m.group(1)!, 'numFmtId') ?? '');
+    final code = _xAttr(m.group(1)!, 'formatCode');
+    if (id != null && code != null) custom[id] = _xUnesc(code);
+  }
+  bool isTime(int id) {
+    if ([18, 19, 20, 21, 45, 46, 47].contains(id)) return true;
+    final c0 = custom[id];
+    if (c0 == null) return false;
+    final c = c0.toLowerCase().replaceAll(RegExp(r'"[^"]*"'), '').replaceAll(RegExp(r'\[(?!h\]|m\]|s\])[^\]]*\]'), '');
+    return c.contains('h') && !c.contains('d') && !c.contains('y');
+  }
+
+  final out = <int>{};
+  final block = RegExp(r'<cellXfs\b[^>]*>(.*?)</cellXfs>', dotAll: true).firstMatch(xml)?.group(1) ?? '';
+  var i = 0;
+  for (final m in RegExp(r'<xf\b([^>]*)>').allMatches(block)) {
+    final id = int.tryParse(_xAttr(m.group(1)!, 'numFmtId') ?? '') ?? 0;
+    if (isTime(id)) out.add(i);
+    i++;
+  }
+  return out;
+}
+
+int _xCol(String letters) {
+  var n = 0;
+  for (final u in letters.codeUnits) {
+    n = n * 26 + (u - 64);
+  }
+  return n;
+}
+
+String _xSaat(double v) {
+  final m = (v * 1440).round();
+  return '${m ~/ 60}:${(m % 60).toString().padLeft(2, '0')}';
+}
+
+ExcelVeri excelOku(Uint8List bytes) {
+  final z = _xUnzip(bytes);
+  String xml(String n) => z[n] == null ? '' : utf8.decode(z[n]!);
+  // ilk (gizli olmayan) sayfayı bul
+  var sheetPath = '';
+  final wb = xml('xl/workbook.xml'), rels = xml('xl/_rels/workbook.xml.rels');
+  for (final m in RegExp(r'<sheet\b([^>]*)>').allMatches(wb)) {
+    if ((_xAttr(m.group(1)!, 'state') ?? '') == 'hidden') continue;
+    final rid = _xAttr(m.group(1)!, 'r:id');
+    for (final r in RegExp(r'<Relationship\b([^>]*)>').allMatches(rels)) {
+      if (_xAttr(r.group(1)!, 'Id') == rid) {
+        final t = _xAttr(r.group(1)!, 'Target') ?? '';
+        sheetPath = t.startsWith('/') ? t.substring(1) : 'xl/$t';
+      }
+    }
+    if (sheetPath.isNotEmpty) break;
+  }
+  if (sheetPath.isEmpty || z[sheetPath] == null) {
+    final ks = z.keys.where((k) => k.startsWith('xl/worksheets/sheet')).toList()..sort();
+    if (ks.isEmpty) throw const FormatException('Excelde sayfa bulunamadı');
+    sheetPath = ks.first;
+  }
+  final shared = _xShared(xml('xl/sharedStrings.xml'));
+  final timeSt = _xTimeStyles(xml('xl/styles.xml'));
+
+  // hücreleri oku
+  final rows = <int, Map<int, _XCell>>{};
+  final sheet = xml(sheetPath);
+  for (final m in RegExp(r'<c\b([^>]*?)(?:/>|>(.*?)</c>)', dotAll: true).allMatches(sheet)) {
+    final at = m.group(1)!;
+    final body = m.group(2);
+    if (body == null) continue;
+    final ref = RegExp(r'([A-Z]+)(\d+)').firstMatch(_xAttr(at, 'r') ?? '');
+    if (ref == null) continue;
+    final t = _xAttr(at, 't') ?? '';
+    final st = int.tryParse(_xAttr(at, 's') ?? '') ?? 0;
+    Object? val;
+    if (t == 'inlineStr') {
+      val = _xUnesc(RegExp(r'<t\b[^>]*>(.*?)</t>', dotAll: true).allMatches(body).map((e) => e.group(1)).join());
+    } else {
+      final v = RegExp(r'<v>(.*?)</v>', dotAll: true).firstMatch(body)?.group(1);
+      if (v == null) continue;
+      if (t == 's') {
+        final i = int.tryParse(v) ?? -1;
+        val = (i >= 0 && i < shared.length) ? shared[i] : null;
+      } else if (t == 'str') {
+        val = _xUnesc(v);
+      } else if (t == 'b' || t == 'e') {
+        val = null;
+      } else {
+        val = double.tryParse(v);
+      }
+    }
+    if (val == null) continue;
+    (rows[int.parse(ref.group(2)!)] ??= {})[_xCol(ref.group(1)!)] = _XCell(val, st);
+  }
+
+  String clean(String s) => s.replaceAll(RegExp(r'\s+'), ' ').trim();
+  String txt(int r, int c) {
+    final v = rows[r]?[c]?.v;
+    if (v is String) return clean(v);
+    if (v is double) return f2(v);
+    return '';
+  }
+
+  double? numAt(int r, int c) {
+    final v = rows[r]?[c]?.v;
+    if (v is double) return v;
+    if (v is String) return double.tryParse(v.replaceAll(',', '.').trim());
+    return null;
+  }
+
+  String? dateAt(int r, int c) {
+    final v = rows[r]?[c]?.v;
+    if (v is double) {
+      if (v < 36526 || v > 73415) return null;
+      final d = DateTime.utc(1899, 12, 30).add(Duration(days: v.floor()));
+      return '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+    }
+    if (v is String) {
+      final s = dparse(v);
+      return RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(s) ? s : null;
+    }
+    return null;
+  }
+
+  final d = ExcelVeri();
+  var baseId = DateTime.now().microsecondsSinceEpoch;
+  String nid() => 'x${baseId++}';
+  final rn = rows.keys.toList()..sort();
+
+  // başlık satırı: "SAAT-SEFER" ve "TUTAR" sütunlarını bul
+  int cE = -1, cG = -1;
+  for (final r in rn) {
+    for (final e in rows[r]!.entries) {
+      final v = e.value.v;
+      if (v is! String) continue;
+      final n = norm(v).replaceAll(RegExp(r'\s+'), '');
+      if (cE < 0 && (n == 'saat-sefer' || n == 'saatsefer')) cE = e.key;
+      if (cG < 0 && n == 'tutar') cG = e.key;
+    }
+    if (cE >= 0) break;
+  }
+  if (cE < 0) return d;
+  if (cG < 0) cG = cE + 10; // bu düzende TUTAR, SAAT-SEFER'in 10 sütun sağında
+
+  var duzeltilen = 0;
+  for (final r in rn) {
+    // ---- İŞ ----
+    final dt = dateAt(r, cE - 3), ad = txt(r, cE - 2);
+    if (dt != null && ad.isNotEmpty) {
+      final e = rows[r]?[cE];
+      var miktar = '';
+      if (e != null) {
+        final v = e.v;
+        if (v is double) {
+          miktar = v == 0 ? '' : ((timeSt.contains(e.st) && v < 1) ? _xSaat(v) : f2(v)); // 1'den büyük sayı = sefer sayısı
+        } else if (v is String) {
+          miktar = clean(v);
+        }
+      }
+      var ucret = numAt(r, cE + 1) ?? 0;
+      final alinan = numAt(r, cE + 3) ?? 0;
+      final borcX = numAt(r, cE + 2); // Excel'deki BORÇ
+      final q = qty(miktar);
+      var not = '';
+      if (borcX != null && borcX > 0.5) {
+        if (q > 0 && (borcX - q * ucret).abs() > 1) {
+          not = 'Excel borcu ${f2(borcX)} (saat ücreti ${f2(ucret)} girilmişti)';
+          ucret = double.parse((borcX / q).toStringAsFixed(2));
+          duzeltilen++;
+        } else if (q == 0) {
+          miktar = '1';
+          ucret = borcX;
+          not = 'Excel borcu ${f2(borcX)}';
+          duzeltilen++;
+        }
+      }
+      final acik = [txt(r, cE + 5), not].where((x) => x.isNotEmpty).join(' · ');
+      final rec = <String, String>{
+        'id': nid(),
+        'tarih': dt,
+        'musteri': ad,
+        'makina': txt(r, cE - 1),
+        'miktar': miktar,
+        'ucret': ucret == 0 ? '' : f2(ucret),
+        'alinan': alinan == 0 ? '' : f2(alinan),
+        'aciklama': acik,
+      };
+      rec.removeWhere((k, v) => v.isEmpty && k != 'id');
+      d.isler.add(rec);
+    }
+    // ---- GİDER ----
+    final gd = dateAt(r, cG - 2), gk = txt(r, cG - 1), gt = numAt(r, cG);
+    if (gd != null && gk.isNotEmpty && gt != null && gt > 0) {
+      final rec = <String, String>{'id': nid(), 'kalem': gk, 'tarih': gd, 'tutar': f2(gt), 'mz': '0', 'aciklama': txt(r, cG + 1)};
+      rec.removeWhere((k, v) => v.isEmpty && k != 'id');
+      d.giderler.add(rec);
+    }
+  }
+
+  // ---- MAZOT: bölüm başlıklarına göre (aylar alt alta tekrarlanır) ----
+  final cur = <int, String>{}; // sütun -> bölüm
+  for (final r in rn) {
+    for (final e in rows[r]!.entries) {
+      final v = e.value.v;
+      if (v is! String) continue;
+      final n = norm(v);
+      if (n.contains('depodan alinan mazot')) {
+        cur[e.key] = 'cikan';
+      } else if (n.contains('petrolden alinan mazot')) {
+        cur[e.key] = 'alim';
+      } else if (n.contains('depoya giren mazot')) {
+        cur[e.key] = 'giren';
+      }
+    }
+    for (final e in cur.entries) {
+      final c = e.key;
+      final dt = dateAt(r, c);
+      if (dt == null) continue;
+      if (e.value == 'giren') {
+        final l = numAt(r, c + 1);
+        if (l != null && l > 0) d.mazot.add({'id': nid(), 'tur': 'giren', 'tarih': dt, 'litre': f2(l)});
+      } else {
+        final l = numAt(r, c + 2);
+        final mk = txt(r, c + 1);
+        if (l == null || l <= 0) continue;
+        final rec = <String, String>{'id': nid(), 'tur': e.value, 'tarih': dt, 'makina': mk, 'litre': f2(l)};
+        if (e.value == 'alim') {
+          final t = numAt(r, c + 3);
+          if (t != null && t > 0) rec['tutar'] = f2(t);
+        }
+        rec.removeWhere((k, v) => v.isEmpty && k != 'id');
+        d.mazot.add(rec);
+      }
+    }
+  }
+  if (duzeltilen > 0) d.notlar.add('$duzeltilen işte Excel\'deki borç tutarı elle girilmişti; borç aynı kalsın diye birim ücret ona göre ayarlandı (açıklamaya yazıldı).');
+  return d;
+}
+
+// Seçilen Excel'i okuyup mevcut verilere ekler ya da yerine koyar
+Future<void> excelYukle(BuildContext c, String b64) async {
+  ExcelVeri d;
+  try {
+    d = excelOku(base64Decode(b64));
+  } catch (e) {
+    if (c.mounted) msg(c, 'Excel dosyası okunamadı: $e');
+    return;
+  }
+  if (d.isler.isEmpty && d.giderler.isEmpty && d.mazot.isEmpty) {
+    if (c.mounted) msg(c, 'Excel dosyasında bu programın düzenine uygun kayıt bulunamadı.');
+    return;
+  }
+  if (!c.mounted) return;
+  final mod = await showDialog<String>(
+      context: c,
+      builder: (x) => AlertDialog(
+            title: const Text('Excel verisi bulundu'),
+            content: SingleChildScrollView(
+              child: Text('${d.isler.length} iş, ${d.giderler.length} gider, ${d.mazot.length} mazot kaydı okundu.'
+                  '${d.notlar.isEmpty ? '' : '\n\n${d.notlar.join('\n')}'}'
+                  '\n\nEkle: mevcut kayıtlar kalır, Excel\'deki yeni kayıtlar eklenir (aynı kayıtlar tekrar eklenmez).'
+                  '\n\nYerine koy: mevcut iş, gider ve mazot kayıtları silinir, yerine Excel\'dekiler gelir.'),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(x), child: const Text('Vazgeç')),
+              OutlinedButton(onPressed: () => Navigator.pop(x, 'ekle'), child: const Text('Ekle')),
+              FilledButton(onPressed: () => Navigator.pop(x, 'yer'), child: const Text('Yerine koy')),
+            ],
+          ));
+  if (mod == null) return;
+  String sig(R r) => [r['tarih'], norm(r['musteri'] ?? r['kalem'] ?? ''), norm(r['makina'] ?? ''), r['miktar'], r['ucret'], r['alinan'], r['tutar'], r['litre'], r['tur']].join('|');
+  var a = d.isler, b = d.giderler, m = d.mazot;
+  if (mod == 'yer') {
+    S.isler = a;
+    S.giderler = b;
+    S.mazot = m;
+    S.musteriler = [];
+    S.makinalar = [];
+    for (final r in [...a, ...m]) {
+      S.ensure(r);
+    }
+  } else {
+    final ex = <String>{...S.isler.map(sig), ...S.giderler.map(sig), ...S.mazot.map(sig)};
+    a = a.where((r) => !ex.contains(sig(r))).toList();
+    b = b.where((r) => !ex.contains(sig(r))).toList();
+    m = m.where((r) => !ex.contains(sig(r))).toList();
+    S.isler.addAll(a);
+    S.giderler.addAll(b);
+    S.mazot.addAll(m);
+    for (final r in [...a, ...m]) {
+      S.ensure(r);
+    }
+  }
+  S.commit();
+  if (c.mounted) msg(c, 'Excel yüklendi: ${a.length} iş, ${b.length} gider, ${m.length} mazot kaydı.');
 }
 
 // ---------------- Yedek hatırlatma ----------------

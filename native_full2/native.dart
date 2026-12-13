@@ -1,4 +1,5 @@
 // TAM SÜRÜM: telefon bildirimi, parmak izi, GPS konumu, dosyadan yedek yükleme.
+import 'dart:convert';
 import 'package:file_selector/file_selector.dart' as fs;
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:geolocator/geolocator.dart';
@@ -86,6 +87,7 @@ class Nat {
     try {
       final f = await fs.openFile();
       if (f == null) return null;
+      if (f.name.toLowerCase().endsWith('.xlsx')) return 'XLSX64:${base64Encode(await f.readAsBytes())}';
       return await f.readAsString();
     } catch (_) {
       return null;
